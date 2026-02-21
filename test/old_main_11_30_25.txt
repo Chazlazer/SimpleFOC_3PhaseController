@@ -1,0 +1,352 @@
+#include <Arduino.h>
+
+#include "hw_config.h"
+#include "EEPROM.h"
+#include "StateMachine.h"
+#include "user_configs.h"
+
+#include "SimpleFOC.h"
+#include "SimpleFOCDrivers.h"
+#include "drivers/stspin32g4/STSPIN32G4.h"
+#include "utilities/stm32math/STM32G4CORDICTrigFunctions.h"
+#include "SimpleCAN.h"
+
+#define VERSION_NUM 1.0f;
+
+const unsigned long TOGGLE_INTERVAL = 10;  
+unsigned long lastToggleTime = 0;
+bool phaseState = false;  // track LED/pin state
+
+const unsigned long PRINT_INTERVAL = 400;   // 50 ms
+unsigned long lastPrintTime = 0;
+
+// CANBUS
+// pass in optional shutdown and terminator pins that disable transceiver and add 120ohm resistor respectively
+SimpleCan can1(CAN_SHDN,CAN_TERM);
+static void init_CAN();
+static void handleCanMessage(FDCAN_RxHeaderTypeDef rxHeader, uint8_t *rxData);
+float uint_to_float(int x_int, float x_min, float x_max, int bits);
+SimpleCan::RxHandler can1RxHandler(8, handleCanMessage);
+float commands[5];
+volatile bool can_special_msg1 = false;
+volatile bool can_special_msg2 = false;
+volatile bool can_new_msg = false;
+uint8_t last_can_data[8];
+
+STSPIN32G4 driver = STSPIN32G4();
+
+BLDCMotor motor = BLDCMotor(14,1.4);
+// BLDCMotor motor = BLDCMotor(11, 0.4, 380);
+
+// Current Sensor
+LowsideCurrentSense currentSense = LowsideCurrentSense(0.003f, -64.0f/7.0f, OP1_OUT, _NC, OP2_OUT);
+
+SPIClass spi3 = SPIClass(SPI_MOSI, SPI_MISO,SPI_SCK);
+TwoWire i2c2 = TwoWire(I2C_SDA, I2C_SCL);
+// Encoder
+// MagneticSensorSPI sensor = MagneticSensorSPI(AS5048_SPI,SPI_CS);
+MagneticSensorSPI sensor = MagneticSensorSPI(MA730_SPI,SPI_CS);
+// MagneticSensorI2C sensor = MagneticSensorI2C(AS5600_I2C);
+//target variable
+float target_velocity = 0;
+
+// angle set point variable
+float target_position = 0;
+// instantiate the commander
+Commander command = Commander(Serial);
+void doTarget(char* cmd) { command.scalar(&target_position, cmd); }
+
+LowPassFilter lpf = LowPassFilter(0.1);
+LowPassFilter lpf_vel = LowPassFilter(0.01f);
+
+float VREF = 3.3;
+float scale = 11.0;
+
+float Kp = 6.0;
+float Kd = 0.1;
+float tff = 0.0;
+
+
+
+void setup() {
+  delay(7000);
+  pinMode(LED_BUILTIN, OUTPUT);
+  pinMode(M_SEL,OUTPUT);
+  pinMode(CAN_STBY,OUTPUT);
+  pinMode(V_SENSE, INPUT_ANALOG);
+  SimpleFOC_CORDIC_Config();
+  digitalWrite(M_SEL,LOW);
+  digitalWrite(CAN_STBY,LOW);
+  init_CAN();
+  digitalWrite(CAN_TERM,HIGH);
+  
+  // Init Serial USB
+  Serial.begin(115200);
+  SimpleFOCDebug::enable(&Serial);
+  // Init Sensor
+  sensor.init(&spi3);
+  // i2c2.setClock(400000);
+  // sensor.init(&i2c2);
+  motor.linkSensor(&sensor);
+
+  // driver config
+  // power supply voltage [V]
+  driver.voltage_power_supply = 12;
+  driver.pwm_frequency = 20000;
+  driver.dead_zone = 0.005f;
+  if(!driver.init()){
+    Serial.println("Driver init failed!");
+    return;
+  }
+  STSPIN32G4Logic logic = driver.getLogicRegister();
+  Serial.println((int)logic.dtmin, HEX);  // prints 1
+
+  // link current sense and the driver
+  currentSense.linkDriver(&driver);
+  // currentSense.skip_align = true;
+  // current sensing
+  // no need for aligning
+  
+  // logic.dtmin = 0;
+  // Serial.print("Setting VDS: ");
+  // Serial.println((int)logic.dtmin, HEX);  // prints 1
+  // driver.unlock();
+  // driver.setLogicRegister(logic);
+  // driver.lock();
+  // logic = driver.getLogicRegister();
+  // Serial.println((int)logic.dtmin, HEX);  // prints 0
+  // link the motor and the driver
+  motor.linkDriver(&driver);
+  
+  motor.voltage_sensor_align = 2.0;
+  motor.velocity_index_search = 3.0;
+  motor.torque_controller = TorqueControlType::voltage;
+  motor.controller = MotionControlType::torque;
+
+  motor.phase_inductance = 0.41*1e-3;
+  float I_BW = 1500;
+  float Kp_q = motor.phase_inductance*I_BW;
+  float Ki_q = Kp_q * motor.phase_resistance/motor.phase_inductance;
+  // motor.PID_velocity.P = 0.01;
+  // motor.PID_velocity.I = 3;
+  // motor.voltage_limit = 6;
+  // motor.PID_velocity.output_ramp = 1000;
+  motor.LPF_velocity.Tf = 0.01f;
+  // motor.P_angle.P = 20.0;
+  motor.velocity_limit = 20;
+  // motor.useMonitoring(Serial);
+  float I_val = 5.5;
+
+  // foc current control parameters (Arduino UNO/Mega)
+  motor.PID_current_q.P = Kp_q;
+  motor.PID_current_q.I = 100;
+  motor.PID_current_q.output_ramp = 50;
+  // motor.LPF_current_q.Tf = 0.02;
+
+  motor.PID_current_d.P= Kp_q;
+  motor.PID_current_d.I = 100;
+  motor.PID_current_d.output_ramp = 50;
+  // motor.LPF_current_d.Tf = 0.02;
+  // motor.PID_current_q.P = 0.5;
+  // motor.PID_current_q.I = 10.0;
+  // motor.PID_current_q.limit = 8.0;
+  // motor.PID_current_q.output_ramp = 0.0;
+  // motor.LPF_current_q.Tf = 0.02;
+
+  // motor.PID_current_d.P= 0.5;
+  // motor.PID_current_d.I = 10.0;
+  // motor.PID_current_d.limit = 8.0;
+  // motor.PID_current_d.output_ramp = 0.0;
+  // motor.LPF_current_d.Tf = 0.02;
+
+  // init motor hardware
+  if(!motor.init()){
+    Serial.println("Motor init failed!");
+    return;
+  }
+  // init current sense
+  if (currentSense.init())  Serial.println("Current sense init success!");
+  else{
+    Serial.println("Current sense init failed!");
+    return;
+  }
+  currentSense.driverAlign(motor.voltage_sensor_align);
+  
+  // currentSense.skip_align = true;
+  motor.linkCurrentSense(&currentSense);
+  // motor.current_sense->skip_align
+  motor.current_limit = 3.0;
+  motor.initFOC();
+  // add target command T
+  command.add('T', doTarget, "target angle");
+  
+  Serial.println("Motor ready!");
+  Serial.println("Set target position [rad]");
+  _delay(1000);
+  digitalWrite(LED_BUILTIN,HIGH);
+}
+
+void loop() {
+    if (can_new_msg) {
+        noInterrupts();
+        uint8_t data_copy[8];
+        memcpy(data_copy, last_can_data, 8);
+        can_new_msg = false;
+        interrupts();
+
+        // Now unpack safely outside ISR
+        int p_int  = (data_copy[0] << 8) | data_copy[1];
+        int v_int  = (data_copy[2] << 4) | (data_copy[3] >> 4);
+        int kp_int = ((data_copy[3] & 0xF) << 8) | data_copy[4];
+        int kd_int = (data_copy[5] << 4) | (data_copy[6] >> 4);
+        int t_int  = ((data_copy[6] & 0xF) << 8) | data_copy[7];
+
+        commands[0] = uint_to_float(p_int,  -30.0, 30.0, 16);
+        target_position = commands[0];
+
+        // Serial.print("Target Set to: ");
+        // Serial.println(commands[0]);
+    }
+  motor.loopFOC();
+  float pos_error = target_position - sensor.getAngle();
+  float vel_error = motor.velocity_limit - lpf_vel(sensor.getVelocity());
+  // motor.target = motor.sensor_direction*max(min( Kp * (pos_error) + Kd *(vel_error),motor.current_limit),-motor.current_limit);
+  motor.target = target_position;
+  motor.move();
+
+  unsigned long now = millis();
+  if (now - lastPrintTime >= TOGGLE_INTERVAL) {   // 100 Hz = every 10 ms
+    // float vA   = _readADCVoltageLowSide(OP1_OUT, currentSense.params);
+    // float vC   = _readADCVoltageLowSide(OP2_OUT, currentSense.params);
+    // float offA = currentSense.offset_ia;
+    // float offC = currentSense.offset_ic;
+    // float dA   = vA - offA;
+    // float dC   = vC - offC;
+    // float Ia_lib = dA * currentSense.gain_a; // amps as library produces
+    // float Ic_lib = dC * currentSense.gain_c;
+
+
+    // _startADC3PinConversionLowSide();
+    // float vA   = _readADCVoltageLowSide(OP1_OUT, currentSense.params); // V or mV depending on lib
+    // float offA = currentSense.offset_ia;
+    // float dA   = vA - offA;
+    // Serial.print("vA:"); Serial.print(vA,6);
+    // Serial.print(" offA:"); Serial.print(offA,6);
+    // Serial.print(" dA:"); Serial.println(dA,6);
+    // Serial.print("vA:"); Serial.print(vA,6);
+    // Serial.print(" offA:"); Serial.print(offA,6);
+    // Serial.print(" dA:"); Serial.print(dA,6);
+    // Serial.print(" Ia_lib(A):"); Serial.print(Ia_lib,6);
+    // Serial.print(" ");
+    // Serial.print("vC:"); Serial.print(vC,6);
+    // Serial.print(" offC:"); Serial.print(offC,6);
+    // Serial.print(" dC:"); Serial.print(dC,6);
+    // Serial.print(" Ic_lib(A):"); Serial.println(Ic_lib,6);
+    PhaseCurrent_s currents = currentSense.getPhaseCurrents();
+    float ia = currents.a*1000;
+    float ic = currents.c*1000;
+    float ib = -(ia + ic);
+    float it = ia + ib + ic;
+    // Serial.print("Torque: ");
+    // Serial.print(motor.current.q);
+    // Serial.print(" Current: ");
+    // float raw_adc = _readADCVoltageLowSide(V_SENSE,currentSense.params);
+    // Serial.print(target_position);
+    // Serial.print(" ");
+    // Serial.print(sensor.getAngle());
+    // Serial.print(" ");
+    // Serial.print(pos_error);
+    // Serial.print(" ");
+    // Serial.print(motor.velocity_limit);
+    // Serial.print(" ");
+    // Serial.print(sensor.getVelocity());
+    // Serial.print(" ");
+    // Serial.print(vel_error);
+    // Serial.print(" ");
+    // Serial.print(motor.target);
+    // Serial.print(" ");
+    // Serial.print(lpf(11.0f*raw_adc));
+    // Serial.print(" ");
+    Serial.print(ia/1000); // Amps
+    Serial.print(" ");
+    Serial.print(ib/1000); // Amps
+    Serial.print(" ");
+    Serial.print(ic/1000); // Amps
+    // // Serial.print(" Total:");
+    Serial.print(motor.target);
+    Serial.print(" ");
+    Serial.print(currentSense.getDCCurrent(motor.electrical_angle));
+    Serial.print(" ");
+    Serial.print(10.0);
+    Serial.print(" ");
+    Serial.println(-10.0);
+    // Total = 0 = ia + ib + ic
+    // Serial.print(" Output Angle: ");
+    // Serial.print(sensor.getAngle());
+    // Serial.print(" Mechanical Angle: ");
+    // Serial.print(sensor.getMechanicalAngle());
+    // Serial.print(" Electrical Angle: ");
+    // Serial.print(sensor.getAngle());
+    // Serial.print(" LPFVelocity: ");
+    // Serial.print(lpf(sensor.getVelocity()));
+    // Serial.print(" Velocity: ");
+    // Serial.println(sensor.getVelocity());
+    lastPrintTime = now;
+  }
+  command.run();
+}
+
+static void init_CAN()
+{
+	Serial.println(can1.init(CanSpeed::Mbit1) == HAL_OK
+					   ? "CAN: initialized."
+					   : "CAN: error when initializing.");
+
+	FDCAN_FilterTypeDef sFilterConfig;
+
+	// Configure Rx filter
+	sFilterConfig.IdType = FDCAN_STANDARD_ID;
+	sFilterConfig.FilterIndex = 0;
+	sFilterConfig.FilterType = FDCAN_FILTER_MASK;
+	sFilterConfig.FilterConfig = FDCAN_FILTER_TO_RXFIFO0;
+	sFilterConfig.FilterID1 = 0x005;
+	sFilterConfig.FilterID2 = 0x7FF;
+
+	can1.configFilter(&sFilterConfig);
+	can1.configGlobalFilter(FDCAN_REJECT, FDCAN_REJECT, FDCAN_FILTER_REMOTE, FDCAN_FILTER_REMOTE);
+	can1.activateNotification(&can1RxHandler);
+
+	Serial.println(can1.start() == HAL_OK
+					   ? "CAN: started."
+					   : "CAN: error when starting.");
+}
+
+static void handleCanMessage(FDCAN_RxHeaderTypeDef rxHeader, uint8_t *rxData)
+{
+    // Copy message quickly
+    for (int i = 0; i < 8; i++) {
+        last_can_data[i] = rxData[i];
+    }
+
+    // Convert to 64-bit word for fast compare
+    uint64_t msg64;
+    memcpy(&msg64, rxData, 8);
+
+    // Compare both patterns
+    if (msg64 == 0xFCFFFFFFFFFFFFFFULL) {
+        can_special_msg1 = true;
+    }
+    else if (msg64 == 0xFDFFFFFFFFFFFFFFULL) {
+        can_special_msg2 = true;
+    }
+    else {
+        can_new_msg = true;
+    }
+}
+
+float uint_to_float(int x_int, float x_min, float x_max, int bits){
+    /// converts unsigned int to float, given range and number of bits ///
+    float span = x_max - x_min;
+    float offset = x_min;
+    return ((float)x_int)*span/((float)((1<<bits)-1)) + offset;
+}
