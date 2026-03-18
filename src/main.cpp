@@ -1,64 +1,52 @@
+// Arduino Includes
 #include <Arduino.h>
-
-#include "clocks.h"
-
-#include "hw_config.h"
 #include "EEPROM.h"
+
+// User Includes
+#include "canbus.h"
+#include "clocks.h"
+#include "hw_config.h"
 #include "StateMachine.h"
 #include "user_configs.h"
 
+// FOC Includes
 #include "SimpleFOC.h"
 #include "SimpleFOCDrivers.h"
 #include "drivers/stspin32g4/STSPIN32G4.h"
 #include "utilities/stm32math/STM32G4CORDICTrigFunctions.h"
-#include "SimpleCAN.h"
 
 #define VERSION_NUM 1.0f
+#define DC_POWER_SUPPLY_VOLTAGE 12.0
 
 // Motor Instance
 BLDCMotor motor = BLDCMotor(14,1.4);
 // BLDCMotor motor = BLDCMotor(11, 0.4, 380);
 
-// // // Driver
+// Driver
 STSPIN32G4 driver = STSPIN32G4();
-#define DC_POWER_SUPPLY_VOLTAGE 12.0
 
-// // Current Sensor
+// Current Sensor
 LowsideCurrentSense currentSense = LowsideCurrentSense(0.003f, -64.0f/7.0f, OP1_OUT, _NC, OP2_OUT);
 
-// // Encoder
+// Encoder
 SPIClass spi3 = SPIClass(SPI_MOSI, SPI_MISO,SPI_SCK);
 MagneticSensorSPI sensor = MagneticSensorSPI(MA730_SPI,SPI_CS);
-
-float target_voltage = 2;
-// instantiate the commander
-Commander command = Commander(Serial);
-void doTarget(char* cmd) { command.scalar(&target_voltage, cmd); }
 
 // // TwoWire i2c2 = TwoWire(I2C_SDA, I2C_SCL);
 // // MagneticSensorI2C sensor = MagneticSensorI2C(AS5600_I2C);
 
-// // User Interface State Machine
-StateMachine state_machine(SystemState::MENU_MODE);
+// SimpleFOC Commander
+Commander command = Commander(Serial);
+float target_voltage = 0.0;
+void doTarget(char* cmd) { command.scalar(&target_voltage, cmd); }
+
+
+// User Interface and State Machine
+StateMachine state_machine;
 MotorConfig cfg;
 
 // CANBUS
-// pass in optional shutdown and terminator pins that disable transceiver and add 120ohm resistor respectively
-SimpleCan can1(CAN_VIO,CAN_TERM);
-static void init_CAN();
-static void handleCanMessage(FDCAN_RxHeaderTypeDef rxHeader, uint8_t *rxData);
-void pack_and_send_reply(uint8_t id, float p, float v, float t, float vb);
-float uint_to_float(int x_int, float x_min, float x_max, int bits);
-int float_to_uint(float x, float x_min, float x_max, int bits);
-SimpleCan::RxHandler can1RxHandler(8, handleCanMessage);
-float commands[5];
-FDCAN_TxHeaderTypeDef TxHeader;
-uint8_t TxData[8];
-volatile bool can_special_msg1 = false;
-volatile bool can_special_msg2 = false;
-volatile bool can_new_msg = false;
-uint8_t last_can_data[8];
-unsigned int p_int = 0.0l;
+CANBus can_bus(CAN_SHDN, CAN_TERM);
 
 bool align_motor_flag = false;
 
@@ -79,12 +67,15 @@ float tff = 0.0f;
 float VREF = 3.3;
 float scale = 11.0;
 
+String inputString = "";
+
+void SerialEvent();
+void can_tx_rx(void);
 void setup_simplefoc();
 void encoder_mode();
 void calibration_mode();
 void setup_mode();
 void motor_mode();
-void read_serial();
 bool isConfigEmpty(const MotorConfig &c);
 void setDefaultMotorConfig(MotorConfig &c);
 float read_vbus();
@@ -93,26 +84,21 @@ void set_dead_time_minimum(bool value);
 void setup() {
     delay(7000);
     pinMode(LED_BUILTIN, OUTPUT);
-    pinMode(CAN_VIO,OUTPUT);
     pinMode(CAN_TERM,OUTPUT);
-    // pinMode(M_SEL,OUTPUT);
-    // pinMode(CAN_STBY,OUTPUT);
     pinMode(V_SENSE, INPUT_ANALOG);
-    // digitalWrite(M_SEL,LOW);
-    // digitalWrite(CAN_STBY,LOW);
-    digitalWrite(CAN_VIO,HIGH);
-    digitalWrite(CAN_TERM,LOW);
     
     // Initalize CORDIC
     SimpleFOC_CORDIC_Config();
+
     
     // Init Serial USB
     Serial.begin(115200);
+    inputString.reserve(200);
     SimpleFOCDebug::enable(&Serial);
-
+    
     // Read Config Data from Flash
     cfg = EEPROM.get(EEPROM_ADDR_DIRECTION, cfg);  // Reads entire struct
-
+    
     // Check validity and apply defaults if necessary
     if(isConfigEmpty(cfg)) {
       Serial.println("Flash empty or invalid, loading defaults...");
@@ -122,18 +108,18 @@ void setup() {
       Serial.println();
       Serial.println("Loaded motor config from flash");
     }
-
+    
     // Initalize State Machine Config with Flash Config
     state_machine.setMotorConfig(&cfg);
-
+    
     // Setup SimpleFOC
     setup_simplefoc();
-
+    
     // Load in motor Direction to Skip Calibration
     if(cfg.sensor_direction != 4){
       motor.sensor_direction = cfg.sensor_direction;
       Serial.print("Loaded motor direction: ");
-
+      
       if (motor.sensor_direction == Direction::CW) {
         // motor.init();
         motor.initFOC();
@@ -155,7 +141,16 @@ void setup() {
       store_inital_value = false;
     }
     
-    init_CAN();
+    // Init CAN
+    can_bus.init(&cfg);
+
+    // Setup CAN RX/TX
+    can_bus.can_rx_init();
+    can_bus.can_tx_init();
+    
+    // Start CAN Bus
+    can_bus.start();
+    
     Serial.print("Version: ");
     Serial.println(VERSION_NUM);
     state_machine.print_menu();
@@ -163,49 +158,9 @@ void setup() {
 }
 
 void loop() {
-    if (Serial.available()) {
-        read_serial();
-    }
-
-    if (can_special_msg1 && (state_machine.getState() != SystemState::MOTOR_MODE)) {
-        can_special_msg1 = false;
-        state_machine.setState(SystemState::MOTOR_MODE);  
-        // Serial.println("Special message 1 received!");
-        // e.g. stop motor
-    }
-
-    if (can_special_msg2 && (state_machine.getState() != SystemState::MENU_MODE)) {
-        can_special_msg2 = false;
-        state_machine.setState(SystemState::MENU_MODE);  
-        // Serial.println("Special message 2 received!");
-        // e.g. recalibrate or change mode
-    }
-    if (can_new_msg) {
-        noInterrupts();
-        uint8_t data_copy[8];
-        memcpy(data_copy, last_can_data, 8);
-        can_new_msg = false;
-        interrupts();
-
-        // Now unpack safely outside ISR
-        int p_int  = (data_copy[0] << 8) | data_copy[1];
-        int v_int  = (data_copy[2] << 4) | (data_copy[3] >> 4);
-        int kp_int = ((data_copy[3] & 0xF) << 8) | data_copy[4];
-        int kd_int = (data_copy[5] << 4) | (data_copy[6] >> 4);
-        int t_int  = ((data_copy[6] & 0xF) << 8) | data_copy[7];
-
-        target_position = uint_to_float(p_int,  -cfg.P_MAX,  cfg.P_MAX, 16);
-        target_velocity = uint_to_float(v_int,  -cfg.V_MAX,  cfg.V_MAX, 12);
-        // Kp = uint_to_float(kp_int, -cfg.KP_MAX, cfg.KP_MAX, 12);
-        // Kd = uint_to_float(kd_int, -cfg.KD_MAX, cfg.KD_MAX, 12);
-        // tff = uint_to_float(t_int,  -cfg.I_MAX*cfg.KT*cfg.GR, cfg.I_MAX*cfg.KT*cfg.GR, 12);
-
-        float current_position = max(min(motor.shaftAngle()/cfg.GR,cfg.P_MAX),-cfg.P_MAX);
-        float current_velocity = max(min(motor.shaftVelocity()/cfg.GR, cfg.V_MAX), -cfg.V_MAX);
-        pack_and_send_reply(cfg.CAN_ID, current_position, current_velocity,
-                            motor.current.q*cfg.KT, read_vbus());
-    }
-
+    SerialEvent();
+    can_tx_rx();
+    // Update Sensor if loopFOC isn't running
     if(state_machine.currentState != SystemState::MOTOR_MODE){
       sensor.update();
     }
@@ -368,7 +323,8 @@ void setup_simplefoc(){
 
 }
 
-void read_serial(){
+void SerialEvent(){
+  if(Serial.available()){
     char key = Serial.read();
     switch (key) {
       case MENU_CMD:
@@ -399,6 +355,7 @@ void read_serial(){
       default: 
           break;
     }
+  }
 }
 
 void encoder_mode(){
@@ -493,26 +450,28 @@ void motor_mode(){
   }
   else if(cfg.MOTOR_MODE == MotionControlType::angle){
 
-  float target = max(min( Kp * (target_position - sensor.getAngle()) + Kd *(motor.velocity_limit - sensor.getVelocity()),motor.voltage_limit),-motor.voltage_limit);
+  float target = max(min( Kp * (can_bus.commands.position - sensor.getAngle()) + Kd *(motor.velocity_limit - sensor.getVelocity()),motor.voltage_limit),-motor.voltage_limit);
   motor.target = target*motor.sensor_direction;
   // motor.target = target_position;
   motor.loopFOC();
   motor.move();
   if (now - lastPrintTime2 >= 100) {
       lastPrintTime2 += 20;
-      Serial.print("Pos ");
-      Serial.print(target_position);
+      Serial.print("\rPos ");
+      Serial.print(can_bus.commands.position);
       Serial.print(" Vel: ");
-      Serial.print(target_velocity);
+      Serial.print(can_bus.commands.velocity);
       Serial.print(" Kp: ");
-      Serial.print(Kp);
+      Serial.print(can_bus.commands.Kp);
       Serial.print(" Kd: ");
-      Serial.println(Kd);
+      Serial.print(can_bus.commands.Kd);
+      Serial.print(" Tff ");
+      Serial.print(can_bus.commands.tff);
       // Serial.print(" PosErr: ");
       // Serial.print(pos_error);
       // Serial.print(" VelErr: ");
       // Serial.println(vel_error);
-  }
+    }
   }
 }
 
@@ -538,6 +497,7 @@ void setDefaultMotorConfig(MotorConfig &c) {
   c.CAN_TIMEOUT = 100;
   c.MZERO = 0;
   c.CAN_RES = false;
+  c.CAN_ENABLE = true;
   c.MOTOR_MODE = MotionControlType::angle;
   c.sensor_direction = Direction::UNKNOWN;
 }
@@ -566,92 +526,35 @@ float read_vbus(){
   // Kd = 0.0;
 // }
 
-static void init_CAN()
-{
-	Serial.println(can1.init(CanSpeed::Mbit1) == HAL_OK
-					   ? "CAN: initialized."
-					   : "CAN: error when initializing.");
+void can_tx_rx(void){
+  unsigned int now = millis();
+	int no_message = HAL_FDCAN_GetRxMessage(&can_bus.hfdcan1, FDCAN_RX_FIFO0, &can_bus.can_rx.rx_header, can_bus.can_rx.data);
+  // if (now - lastPrintTime2 >= 100) {
+  //     lastPrintTime2 += 20;
+  //     Serial.print("Message ");
+  //     Serial.println(no_message == HAL_OK ? "Received" : "None");
 
-	FDCAN_FilterTypeDef sFilterConfig;
+  //   }
+	if(!no_message){
 
-	// Configure Rx filter
-	sFilterConfig.IdType = FDCAN_STANDARD_ID;
-	sFilterConfig.FilterIndex = 0;
-	sFilterConfig.FilterType = FDCAN_FILTER_MASK;
-	sFilterConfig.FilterConfig = FDCAN_FILTER_TO_RXFIFO0;
-	sFilterConfig.FilterID1 = cfg.CAN_ID;
-	sFilterConfig.FilterID2 = 0x7FF;
+    // Pack commands
+		can_bus.pack_reply(&can_bus.can_tx, cfg.CAN_ID,  motor.shaftAngle()/cfg.GR, motor.shaftVelocity()/cfg.GR, currentSense.getDCCurrent()*cfg.KT*cfg.GR);	// Pack response
+		HAL_FDCAN_AddMessageToTxFifoQ(&can_bus.hfdcan1, &can_bus.can_tx.tx_header, can_bus.can_tx.data);	// Send response
+	  if(((can_bus.can_rx.data[0]==0xFF) & (can_bus.can_rx.data[1]==0xFF) & (can_bus.can_rx.data[2]==0xFF) & (can_bus.can_rx.data[3]==0xFF) & (can_bus.can_rx.data[4]==0xFF) & (can_bus.can_rx.data[5]==0xFF) & (can_bus.can_rx.data[6]==0xFF) & (can_bus.can_rx.data[7]==0xFC))){
+		  state_machine.setState(SystemState::MOTOR_MODE);
+		  }
+	  else if(((can_bus.can_rx.data[0]==0xFF) & (can_bus.can_rx.data[1]==0xFF) & (can_bus.can_rx.data[2]==0xFF) & (can_bus.can_rx.data[3]==0xFF) * (can_bus.can_rx.data[4]==0xFF) & (can_bus.can_rx.data[5]==0xFF) & (can_bus.can_rx.data[6]==0xFF) & (can_bus.can_rx.data[7]==0xFD))){
+		  state_machine.setState(SystemState::MENU_MODE);
+		  }
+	  else if(((can_bus.can_rx.data[0]==0xFF) & (can_bus.can_rx.data[1]==0xFF) & (can_bus.can_rx.data[2]==0xFF) & (can_bus.can_rx.data[3]==0xFF) * (can_bus.can_rx.data[4]==0xFF) & (can_bus.can_rx.data[5]==0xFF) & (can_bus.can_rx.data[6]==0xFF) & (can_bus.can_rx.data[7]==0xFE))){
+		  state_machine.setState(SystemState::ZERO_MODE);
+		  }
+	  else{
+      // Unpack commands
+		  can_bus.unpack_cmd(can_bus.can_rx);
 
-	can1.configFilter(&sFilterConfig);
-	can1.configGlobalFilter(FDCAN_REJECT, FDCAN_REJECT, FDCAN_FILTER_REMOTE, FDCAN_FILTER_REMOTE);
-	can1.activateNotification(&can1RxHandler);
-
-	Serial.println(can1.start() == HAL_OK
-					   ? "CAN: started."
-					   : "CAN: error when starting.");
-}
-
-static void handleCanMessage(FDCAN_RxHeaderTypeDef rxHeader, uint8_t *rxData)
-{
-    // Copy message quickly
-    for (int i = 0; i < 8; i++) {
-        last_can_data[i] = rxData[i];
-    }
-    can_new_msg = true;
-
-    // // Convert to 64-bit word for fast compare
-    // uint64_t msg64;
-    // memcpy(&msg64, rxData, 8);
-
-    // // Compare both patterns
-    // if (msg64 == 0xFCFFFFFFFFFFFFFFULL) {
-    //     can_special_msg1 = true;
-    // }
-    // else if (msg64 == 0xFDFFFFFFFFFFFFFFULL) {
-    //     can_special_msg2 = true;
-    // }
-    // else {
-    //     can_new_msg = true;
-    // }
-}
-
-float uint_to_float(int x_int, float x_min, float x_max, int bits){
-    /// converts unsigned int to float, given range and number of bits ///
-    float span = x_max - x_min;
-    float offset = x_min;
-    return ((float)x_int)*span/((float)((1<<bits)-1)) + offset;
-}
-
-int float_to_uint(float x, float x_min, float x_max, int bits){
-   // Converts a float to an unsigned int, given range and number of bits ///
-    float span = x_max - x_min;
-    float offset = x_min;
-    return (int) ((x-offset)*((float)((1<<bits)-1))/span);
-}
-
-void pack_and_send_reply(uint8_t id, float p, float v, float t, float vb){
-  TxHeader.Identifier = cfg.CAN_MASTER;
-  TxHeader.IdType = FDCAN_STANDARD_ID;
-  TxHeader.TxFrameType = FDCAN_DATA_FRAME;
-  TxHeader.DataLength = FDCAN_DLC_BYTES_7;
-  TxHeader.ErrorStateIndicator = FDCAN_ESI_ACTIVE;
-  TxHeader.BitRateSwitch = FDCAN_BRS_OFF;
-  TxHeader.FDFormat = FDCAN_CLASSIC_CAN;
-  TxHeader.TxEventFifoControl = FDCAN_NO_TX_EVENTS;
-  TxHeader.MessageMarker = 0;
-
-  unsigned int p_int = float_to_uint(p, -cfg.P_MAX, cfg.P_MAX, 16);
-  unsigned int v_int = float_to_uint(v, -cfg.V_MAX, cfg.V_MAX, 12);
-  unsigned int t_int = float_to_uint(t, -cfg.I_MAX*cfg.KT*cfg.GR,
-                                         cfg.I_MAX*cfg.KT*cfg.GR, 12);
-  unsigned int vb_int = float_to_uint(vb, 0.0, driver.voltage_limit,8);
-
-  TxData[0] = id;
-  TxData[1] = p_int>>8;
-  TxData[2] = p_int&0xFF;
-  TxData[3] = v_int>>4;
-  TxData[4] = ((v_int&0xF)<<4) + (t_int>>8);
-  TxData[5] = t_int&0xFF;
-  TxData[6] = vb_int;
-  can1.addMessageToTxFifoQ(&TxHeader,TxData);
+      // Reset timeout counter
+		  can_bus.timeout = 0;
+	  }
+	}
 }

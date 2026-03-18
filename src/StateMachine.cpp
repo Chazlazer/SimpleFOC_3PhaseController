@@ -1,9 +1,8 @@
 #include "Arduino.h"
 #include "StateMachine.h"
 
-StateMachine::StateMachine(SystemState initial) {
-  currentState = initial;
-  nextState = initial;
+StateMachine::StateMachine() {
+  currentState = SystemState::MENU_MODE;
   stateChange = true;
 }
 
@@ -83,6 +82,8 @@ void StateMachine::print_setup(){
     Serial.printf(" %-4s %-31s %-5s %-6s ", "t", "CAN Timeout (cycles)(0 = none)", "0", "1000");Serial.println( cfg.CAN_TIMEOUT);
     Serial.printf(" %-4s %-31s %-5s %-6s ", "r", "CAN Termination ON/OFF", "-", "-");
     cfg.CAN_RES == true ? Serial.println("ON") : Serial.println("OFF");
+    Serial.printf(" %-4s %-31s %-5s %-6s ", "u", "CAN Enable ON/OFF", "-", "-");
+    cfg.CAN_ENABLE == true ? Serial.println("ON") : Serial.println("OFF");
     Serial.printf("\r\n FOC:\r\n");
     Serial.printf(" %-4s %-31s %-5s %-6s ", "y", "Loop Type ", "-", "-");
     if(cfg.MOTOR_MODE == MotionControlType::angle){
@@ -124,14 +125,13 @@ void StateMachine::processCommand(String cmd) {
     case 'm': cfg.CAN_MASTER = (int)value; break;
     case 't': cfg.CAN_TIMEOUT = (int)value; break;
     case 'r': cfg.CAN_RES = (bool)value;
-        cfg.CAN_RES == true ? digitalWrite(CAN_TERM, HIGH) : digitalWrite(CAN_TERM, LOW); break;
+              cfg.CAN_RES == true ? digitalWrite(CAN_TERM, HIGH) : digitalWrite(CAN_TERM, LOW); break;
     case 'y': // switch loop type
       if (value == 0) cfg.MOTOR_MODE = MotionControlType::angle;
       else if (value == 1) cfg.MOTOR_MODE = MotionControlType::velocity;
       break;
-    case 'u': // switch loop type
-      if (value == 0) digitalWrite(CAN_VIO,HIGH);
-      else if (value == 1) digitalWrite(CAN_VIO,LOW);
+    case 'u': cfg.CAN_ENABLE = (bool)value;
+              cfg.CAN_ENABLE == true ? digitalWrite(CAN_SHDN, LOW) : digitalWrite(CAN_SHDN, HIGH); break;
       break;
     default:
       Serial.println("Invalid prefix or command");

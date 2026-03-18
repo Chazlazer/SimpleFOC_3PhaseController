@@ -9,9 +9,13 @@ struct MotorConfig {
   float I_BW;        // Current Bandwidth
   float I_MAX;       // Current Limit
   float P_MAX;       // Max Position Setpoint
+  float P_MIN;       // Min Position Setpoint
   float V_MAX;       // Max Velocity Setpoint
-  float KP_MAX;      // Max Position Gain
-  float KD_MAX;      // Max Velocity Gain
+  float V_MIN;       // Min Velocity Setpoint
+  float KP_MAX;      // Max Proportional Gain
+  float KP_MIN;      // Min Proportional Gain
+  float KD_MAX;      // Max Damping Gain
+  float KD_MIN;      // Min Damping Gain
   float I_FW_MAX;    // FW Current Limit
   float I_MAX_CONT;  // Continuous Current
   float I_CAL;       // Calibration Current
@@ -25,6 +29,7 @@ struct MotorConfig {
   int CAN_TIMEOUT;   // CAN Timeout
   int MZERO;         // Zero Offset
   bool CAN_RES;
+  bool CAN_ENABLE;
   MotionControlType MOTOR_MODE; // 
   Direction sensor_direction; // Optional: motor sensor direction (0=UNKNOWN,1=CCW,2=CW)
 };

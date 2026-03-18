@@ -26,9 +26,8 @@
 #define OP2_OUT PA6
 
 // CAN
-#define CAN_VIO PB1
+#define CAN_SHDN PB1 // CAN_VIO
 #define CAN_TERM PC5
-#define CAN_STBY PB0
 #define FDCAN_RX PB8
 #define FDCAN_TX PB9
 
@@ -44,4 +43,4 @@
 #define PHASE_WL PE12
 #define PHASE_WH PE13
 
-#endif
+#endif //HARDWARE_CFG_H
