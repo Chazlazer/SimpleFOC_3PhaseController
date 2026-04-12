@@ -43,6 +43,7 @@ public:
     void setMotorConfig(MotorConfig* cfgPtr) { motor_cfg_ptr = cfgPtr; }
     bool m_print_menu = true;
     bool m_in_setup = true;
+    int loop_counter = 0;
     
 private:
     SystemState nextState;

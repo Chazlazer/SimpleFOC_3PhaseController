@@ -8,6 +8,7 @@
 #include "hw_config.h"
 #include "StateMachine.h"
 #include "user_configs.h"
+#include "stspin_driver_helpers.h"
 
 // FOC Includes
 #include "SimpleFOC.h"
@@ -32,23 +33,20 @@ LowsideCurrentSense currentSense = LowsideCurrentSense(0.003f, -64.0f/7.0f, OP1_
 SPIClass spi3 = SPIClass(SPI_MOSI, SPI_MISO,SPI_SCK);
 MagneticSensorSPI sensor = MagneticSensorSPI(MA730_SPI,SPI_CS);
 
-// // TwoWire i2c2 = TwoWire(I2C_SDA, I2C_SCL);
-// // MagneticSensorI2C sensor = MagneticSensorI2C(AS5600_I2C);
+// TwoWire i2c2 = TwoWire(I2C_SDA, I2C_SCL);
+// MagneticSensorI2C sensor = MagneticSensorI2C(AS5600_I2C);
 
 // SimpleFOC Commander
 Commander command = Commander(Serial);
 float target_voltage = 0.0;
 void doTarget(char* cmd) { command.scalar(&target_voltage, cmd); }
 
-
 // User Interface and State Machine
-StateMachine state_machine;
 MotorConfig cfg;
+StateMachine state_machine;
 
 // CANBUS
 CANBus can_bus(CAN_SHDN, CAN_TERM);
-
-bool align_motor_flag = false;
 
 bool store_inital_value = true;
 bool led_state = false;
@@ -78,18 +76,18 @@ void setup_mode();
 void motor_mode();
 bool isConfigEmpty(const MotorConfig &c);
 void setDefaultMotorConfig(MotorConfig &c);
+void run_state_machine();
+void run_timer();
 float read_vbus();
-void set_dead_time_minimum(bool value);
 
 void setup() {
-    delay(7000);
+    delay(5000);
     pinMode(LED_BUILTIN, OUTPUT);
     pinMode(CAN_TERM,OUTPUT);
     pinMode(V_SENSE, INPUT_ANALOG);
     
     // Initalize CORDIC
     SimpleFOC_CORDIC_Config();
-
     
     // Init Serial USB
     Serial.begin(115200);
@@ -155,92 +153,52 @@ void setup() {
     Serial.println(VERSION_NUM);
     state_machine.print_menu();
     motor.disable();
+
+    // Create Timer for Motor Control
+    HardwareTimer* timer16 = new HardwareTimer(TIM16);
+    
+    // Set Timer for 10kHz
+    timer16->setOverflow(10000, HERTZ_FORMAT);
+
+    // Attach Function to Timer Interrupt
+    timer16->attachInterrupt(run_timer);
+
+    // Start Timer
+    timer16->resume();
+    delay(10);
 }
 
 void loop() {
+  unsigned long now = millis();
+  if (now - lastPrintTime2 >= 100) {
+      lastPrintTime2 += 20;
+      Serial.print("\rPos ");
+      Serial.print(can_bus.commands.position);
+      Serial.print(" Vel: ");
+      Serial.print(can_bus.commands.velocity);
+      Serial.print(" Kp: ");
+      Serial.print(can_bus.commands.Kp);
+      Serial.print(" Kd: ");
+      Serial.print(can_bus.commands.Kd);
+      Serial.print(" Tff ");
+      Serial.print(can_bus.commands.tff);
+    }
+}
+
+void run_timer(){
+    // Read and Process Serial Commands
     SerialEvent();
+
+    // Run FOC Algorithm and Motion Control
+    motor.loopFOC();
+
+    // Run State Machine
+    run_state_machine();
+
+    // Read and Process CAN Commands
     can_tx_rx();
-    // Update Sensor if loopFOC isn't running
-    if(state_machine.currentState != SystemState::MOTOR_MODE){
-      sensor.update();
-    }
 
-    // --- State-specific behavior ---
-    switch (state_machine.currentState) {
-      case SystemState::MENU_MODE:
-        if (led_state) {
-          digitalWrite(LED_BUILTIN,LOW);
-          motor.disable();
-          led_state = false;
-        }
-        break;
-
-      case SystemState::MOTOR_MODE:
-        if(motor.sensor_direction == Direction::UNKNOWN){
-          Serial.println();
-          Serial.println("Motor Not Calibrated");
-          Serial.println("Run Calibration First");
-          Serial.println();
-          break;
-        }
-        if (!led_state) {
-          digitalWrite(LED_BUILTIN,HIGH);
-          motor.enable();
-          led_state = true;
-        }
-
-        motor_mode();
-        break;
-      
-      case SystemState::SETUP_MODE: {
-        setup_mode();
-        state_machine.setState(SystemState::MENU_MODE);
-        break;
-      }
-      case SystemState::CALIBRATION_MODE:
-        driver.clearFaults();
-        calibration_mode();
-        state_machine.setState(SystemState::MENU_MODE);
-        state_machine.print_menu();
-        break;
-      case SystemState::ENCODER_MODE:
-        encoder_mode();
-        break;
-      default:
-        led_state = false;
-        break;
-    }
-    
-}
-
-void set_dead_time_minimum(bool value){
-  STSPIN32G4Logic logic = driver.getLogicRegister();
-  Serial.print("Current DTMIN: ");
-  Serial.println((int)logic.dtmin, HEX);  
-  logic.dtmin = value;
-  Serial.print("Setting DTMIN: ");
-  Serial.println((int)logic.dtmin, HEX);
-  driver.unlock();
-  driver.setLogicRegister(logic);
-  driver.lock();
-  logic = driver.getLogicRegister();
-  Serial.print("Current DTMIN: ");
-  Serial.println((int)logic.dtmin, HEX);
-}
-
-void set_deglitch_time_vds(int value){
-  STSPIN32G4Logic logic = driver.getLogicRegister();
-  Serial.print("Current deglitch: ");
-  Serial.println((int)logic.vds_p_deg, HEX);  
-  logic.vds_p_deg = value;
-  Serial.print("Setting deglitch: ");
-  Serial.println((int)logic.vds_p_deg, HEX);
-  driver.unlock();
-  driver.setLogicRegister(logic);
-  driver.lock();
-  logic = driver.getLogicRegister();
-  Serial.print("Current deglitch: ");
-  Serial.println((int)logic.vds_p_deg, HEX);
+    state_machine.loop_counter++;
 }
 
 void setup_simplefoc(){
@@ -358,6 +316,59 @@ void SerialEvent(){
   }
 }
 
+void run_state_machine(){
+      // Update Sensor if loopFOC isn't running
+    if(state_machine.currentState != SystemState::MOTOR_MODE){
+      sensor.update();
+    }
+
+    // --- State-specific behavior ---
+    switch (state_machine.currentState) {
+      case SystemState::MENU_MODE:
+        if (led_state) {
+          digitalWrite(LED_BUILTIN,LOW);
+          motor.disable();
+          led_state = false;
+        }
+        break;
+
+      case SystemState::MOTOR_MODE:
+        if(motor.sensor_direction == Direction::UNKNOWN){
+          Serial.println();
+          Serial.println("Motor Not Calibrated");
+          Serial.println("Run Calibration First");
+          Serial.println();
+          break;
+        }
+        if (!led_state) {
+          digitalWrite(LED_BUILTIN,HIGH);
+          motor.enable();
+          led_state = true;
+        }
+
+        motor_mode();
+        break;
+      
+      case SystemState::SETUP_MODE: {
+        setup_mode();
+        state_machine.setState(SystemState::MENU_MODE);
+        break;
+      }
+      case SystemState::CALIBRATION_MODE:
+        driver.clearFaults();
+        calibration_mode();
+        state_machine.setState(SystemState::MENU_MODE);
+        state_machine.print_menu();
+        break;
+      case SystemState::ENCODER_MODE:
+        encoder_mode();
+        break;
+      default:
+        led_state = false;
+        break;
+    }
+}
+
 void encoder_mode(){
     unsigned long now = millis();
     if (now - lastPrintTime >= 20) {
@@ -445,33 +456,13 @@ void setup_mode(){
 }
 
 void motor_mode(){
-  unsigned long now = millis();
   if(cfg.MOTOR_MODE == MotionControlType::velocity){
   }
   else if(cfg.MOTOR_MODE == MotionControlType::angle){
 
   float target = max(min( Kp * (can_bus.commands.position - sensor.getAngle()) + Kd *(motor.velocity_limit - sensor.getVelocity()),motor.voltage_limit),-motor.voltage_limit);
   motor.target = target*motor.sensor_direction;
-  // motor.target = target_position;
-  motor.loopFOC();
   motor.move();
-  if (now - lastPrintTime2 >= 100) {
-      lastPrintTime2 += 20;
-      Serial.print("\rPos ");
-      Serial.print(can_bus.commands.position);
-      Serial.print(" Vel: ");
-      Serial.print(can_bus.commands.velocity);
-      Serial.print(" Kp: ");
-      Serial.print(can_bus.commands.Kp);
-      Serial.print(" Kd: ");
-      Serial.print(can_bus.commands.Kd);
-      Serial.print(" Tff ");
-      Serial.print(can_bus.commands.tff);
-      // Serial.print(" PosErr: ");
-      // Serial.print(pos_error);
-      // Serial.print(" VelErr: ");
-      // Serial.println(vel_error);
-    }
   }
 }
 
@@ -529,12 +520,7 @@ float read_vbus(){
 void can_tx_rx(void){
   unsigned int now = millis();
 	int no_message = HAL_FDCAN_GetRxMessage(&can_bus.hfdcan1, FDCAN_RX_FIFO0, &can_bus.can_rx.rx_header, can_bus.can_rx.data);
-  // if (now - lastPrintTime2 >= 100) {
-  //     lastPrintTime2 += 20;
-  //     Serial.print("Message ");
-  //     Serial.println(no_message == HAL_OK ? "Received" : "None");
 
-  //   }
 	if(!no_message){
 
     // Pack commands

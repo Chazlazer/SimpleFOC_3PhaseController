@@ -62,7 +62,7 @@ void HAL_FDCAN_MspDeInit(FDCAN_HandleTypeDef* fdcanHandle)
 CANBus::CANBus(int shutdown_pin, int terminate_transceiver_pin){
     if (shutdown_pin > 0) {
       pinMode(shutdown_pin, OUTPUT);
-      digitalWrite(shutdown_pin, LOW);
+      digitalWrite(shutdown_pin, HIGH);
     }
     if (terminate_transceiver_pin > 0) {
       pinMode(terminate_transceiver_pin, OUTPUT);
@@ -107,6 +107,7 @@ void CANBus::init(MotorConfig* cfg)
     {
       Error_Handler();
     }
+    // wake_up();
 }
 
 void CANBus::can_rx_init(){
@@ -186,7 +187,7 @@ void CANBus::unpack_cmd(CANRxMessage msg){// ControllerStruct * controller){
         commands.Kd = uint_to_float(kd_int, motor_cfg.KD_MIN, motor_cfg.KD_MAX, 12);
         commands.tff = uint_to_float(t_int, -T_MAX, T_MAX, 12);
 
-  //  Serial.print("Received   ");
+  //  Serial.print("\rReceived   ");
   //  Serial.print(commands.position);
   //  Serial.print("  ");
   //  Serial.print(commands.velocity);
@@ -195,15 +196,22 @@ void CANBus::unpack_cmd(CANRxMessage msg){// ControllerStruct * controller){
   //  Serial.print("  ");
   //  Serial.print(commands.Kd);
   //  Serial.print("  ");
-  //  Serial.println(commands.tff);
+  //  Serial.print(commands.tff);
 }
 
 void CANBus::enable_termination() {
     // Set the termination pin LOW to enable termination
-    digitalWrite(terminate_transceiver_pin, LOW);
+    digitalWrite(terminate_transceiver_pin, HIGH);
 }
 
 void CANBus::disable_termination() {
     // Set the termination pin HIGH to disable termination
-    digitalWrite(terminate_transceiver_pin, HIGH);
+    digitalWrite(terminate_transceiver_pin, LOW);
+}
+
+void CANBus::wake_up() {
+  enable_termination();
+  delay(10); // Short delay to ensure the transceiver wakes up
+  disable_termination();
+  delay(10); // Short delay to allow the transceiver to stabilize
 }

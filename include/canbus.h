@@ -46,6 +46,7 @@ public:
     void unpack_cmd(CANRxMessage msg);
     void enable_termination();
     void disable_termination();
+    void wake_up();
     
 private:
     MotorConfig motor_cfg;

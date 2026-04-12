@@ -131,7 +131,7 @@ void StateMachine::processCommand(String cmd) {
       else if (value == 1) cfg.MOTOR_MODE = MotionControlType::velocity;
       break;
     case 'u': cfg.CAN_ENABLE = (bool)value;
-              cfg.CAN_ENABLE == true ? digitalWrite(CAN_SHDN, LOW) : digitalWrite(CAN_SHDN, HIGH); break;
+              cfg.CAN_ENABLE == true ? digitalWrite(CAN_SHDN, HIGH) : digitalWrite(CAN_SHDN, LOW); break;
       break;
     default:
       Serial.println("Invalid prefix or command");
